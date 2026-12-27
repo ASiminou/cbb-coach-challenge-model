@@ -1,0 +1,253 @@
+---
+title: "When Is a Coach's Challenge Worth It?"
+subtitle: "A decision model for out-of-bounds challenges in men's college basketball — STA 325 Final Project"
+author: "Aaron Siminou"
+format:
+  pdf:
+    geometry: margin=1in
+    fontsize: 11pt
+    fig-pos: "htbp"
+execute:
+  echo: false
+  warning: false
+  message: false
+crossref:
+  title-delim: "."
+---
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+
+out <- "output"
+rep <- file.path(out, "report")
+pct <- function(x, d = 0) paste0(format(round(100 * x, d), nsmall = d), "%")
+num <- function(x, d = 3) format(round(x, d), nsmall = d)
+fig <- function(name) file.path(rep, name)
+
+# Data
+pos      <- read_rds(file.path(out, "pos_model.rds"))
+ch       <- read_rds(file.path(out, "challenges.rds"))
+n_all_ch <- read_rds(file.path(out, "n_all_challenges.rds"))
+rates    <- read_csv(file.path(out, "table_overturn_rates.csv"), show_col_types = FALSE)
+epp      <- read_csv(file.path(out, "table_epp_curve.csv"), show_col_types = FALSE) |>
+  distinct(bucket, epp)
+params   <- jsonlite::read_json(file.path(out, "calculator_params.json"), simplifyVector = TRUE)
+
+# Models
+table1   <- read_csv(fig("table1_model_comparison.csv"), show_col_types = FALSE)
+infer    <- read_csv(file.path(out, "table_inference_interactions.csv"), show_col_types = FALSE)
+lasso    <- read_csv(file.path(out, "table_lasso_coefs.csv"), show_col_types = FALSE)
+ballchk  <- read_csv(file.path(out, "table_ball_value_check.csv"), show_col_types = FALSE)
+
+# Decision results
+grid     <- read_csv(file.path(out, "grid_values.csv"), show_col_types = FALSE)
+bt_tab   <- read_csv(file.path(out, "table_backtest.csv"), show_col_types = FALSE)
+bt       <- read_rds(file.path(out, "backtest.rds"))
+
+# Helpers for quoting numbers
+p_at <- function(scen, m, t) grid |> filter(scenario == scen, margin == m, time_left == t) |> pull(p_star)
+t1   <- function(model, col) table1 |> filter(str_detect(Model, model)) |> pull(all_of(col))
+or_  <- function(term) infer |> filter(.data$term == !!term)
+rate <- function(h) rates |> filter(half == h)
+btw  <- function(w) bt_tab |> filter(window == w)
+
+n_games  <- n_distinct(pos$gameId)
+n_poss   <- nrow(pos)
+n_oob    <- nrow(ch)
+oob_x    <- sum(rates$overturned); oob_n <- sum(rates$n)
+oob_rate <- oob_x / oob_n
+lasso_kept  <- lasso |> filter(term != "(Intercept)", coef != 0) |> nrow()
+lasso_total <- lasso |> filter(term != "(Intercept)") |> nrow()
+int_swing60   <- ballchk |> filter(str_detect(model, "Interactions")) |> pull(ball_swing_60s)
+logit_swing60 <- ballchk |> filter(str_detect(model, "Logistic")) |> pull(ball_swing_60s)
+per_game  <- params$lambda_sec * 2400
+late_lost <- bt |> filter(window == "2nd half") |> summarise(m = mean(res_p_star > 0.95)) |> pull(m)
+to_med <- grid |> filter(str_detect(scenario, "timeout"), abs(margin) <= 5) |>
+  group_by(scenario) |> summarise(m = median(p_star)) |> deframe()
+```
+
+# Introduction
+
+Even with three officials on the floor, referees miss calls, and a single wrong call late in a game can decide it. To limit that risk, men's college basketball coaches have been allowed, starting in the 2025–26 season, to challenge three kinds of calls, namely out-of-bounds rulings, goaltending or basket interference, and whether a secondary defender was in the restricted-area arc [1]. A team must have a timeout to challenge. A successful challenge keeps the timeout and earns one more challenge; an unsuccessful one costs the timeout and the right to challenge again. The stakes can decide games. In a game between Florida and Vanderbilt last season, a successful Florida challenge reversed a call that swung its win probability by roughly 30% [2]. But the decision to challenge must be made in seconds, usually by a video coordinator watching a replay on an iPad. The coordinator may have a good sense of whether the call will be overturned, but has no systematic way to weigh what the challenge could gain against what it risks.
+
+This project begins to build that system for out-of-bounds challenges, the most common type (`r format(n_oob, big.mark = ",")` of the `r format(n_all_ch, big.mark = ",")` men's challenges in our data). The intended user is the video and analytics staff of Duke Men's Basketball. We have two goals. First, we predict a team's win probability from the game state, so that the value of an overturned call can be measured in wins rather than points. Second, we turn those predictions into a decision rule. For any game state, it gives the minimum confidence $p^*$ the staff should have that the call is wrong before challenging. We also use the model for inference, asking how score margin, time remaining, possession, home court, and team strength combine to determine win probability, and in particular whether the effect of the score depends on the time left.
+
+Our approach has three parts. We train four win probability models of increasing flexibility on over a million possessions and select among them by cross-validation, weighing bias against variance. We estimate the value of the ball at different shot-clock readings from the plays surrounding real challenges. Finally, we combine these with the cost of a failed challenge into the threshold $p^*$, present it as decision grids, and deliver it as an interactive app for the sideline.
+
+# Data
+
+## Source
+
+The data come from CBB Analytics. After an email to the founder, Nick Canova, requesting API access and asking about data coverage, we met with him, and he provided two files built for this project. Both cover Division I vs. Division I games, men's and women's, for the 2025–26 season and the 2026–27 season through December 8, 2026, excluding exhibitions and unfinished games.
+
+Possessions (about 2.1 million rows). The file has one row per possession, with the score and game clock at the start and end, how the possession started and ended, the points scored, and the final result. We keep men's regulation possessions, leaving `r format(n_poss, big.mark = ",")` possessions from `r format(n_games, big.mark = ",")` games; the same approach could later be applied to the women's game. Each row is a game state seen from the team with the ball, which is the unit our models predict on.
+
+Challenge play-by-play (about 58,000 rows). The file has every head-coach challenge plus the five plays before and after it, with the challenged call type, the outcome (overturned or not), the shot clock on every play, and a possession number. The surrounding plays matter for two reasons. The play just before the challenge is the out-of-bounds play itself, so its shot clock is what the challenging team would get back if the call were overturned (the challenge row may show the clock after the ruling). And the surrounding plays include many stoppages after which the ball is inbounded, which we use to value possessions at different shot-clock readings. Among men's challenges, `r format(n_oob, big.mark = ",")` were out-of-bounds calls, of which `r pct(oob_rate)` were overturned.
+
+Joining the files. The two files share a game ID and a possession number. For the shot-clock analysis we join each challenge-window play to its possession on these two shared keys, which tells us which team had the ball and how many points it scored by the end of that possession. The win probability models use only the possession file, and the analysis of challenges uses the challenge row and the play before it.
+
+The data has no pregame point spread, so we measure team strength as each team's average final margin in its *other* games that season, shrunk toward zero so that teams with few games are not extreme. This uses later games in the season, so it is a stand-in for a pregame rating such as KenPom. Two minor issues noted by the provider (a score mismatch in about 20 games, and 46 possessions without a score) affect a negligible share of rows.
+
+## Exploratory analysis
+
+Coaches challenge differently as the game goes on. Out-of-bounds challenges are overturned `r pct(rate("1st half")$rate)` of the time in the first half but `r pct(rate("2nd half + OT")$rate)` in the second half and overtime, falling below 50% in the last five minutes (@fig-overturn). These rates describe challenges coaches *chose* to make, not how often calls are wrong. The pattern is consistent with coaches demanding near-certainty early, when a lost challenge forfeits the rest of the game, and accepting longer odds late; the data cannot separate this explanation from others.
+
+```{r}
+#| label: fig-overturn
+#| fig-cap: "Overturn rate of men's out-of-bounds challenges by minute of the game, with 95% Wilson intervals; point size is the number of challenges."
+#| out-width: "55%"
+#| fig-align: center
+include_graphics(fig("fig2_overturn_by_time.png"))
+```
+
+# Methodology
+
+## The decision rule
+
+To make the model practical, its output is not a yes/no recommendation but the smallest confidence at which challenging is worth it. Let $p$ be the staff's confidence that the call is wrong, $G$ the gain in win probability if the call is overturned, $T$ the value of the timeout, and $O$ the value of keeping a challenge for later. Challenging is worthwhile when the expected gain exceeds the expected loss, and what is lost depends on which challenge it is.
+
+First challenge. If it succeeds, the team keeps its timeout and still has a challenge, so it loses nothing. If it fails, it loses the timeout and its remaining challenge. The team should challenge when
+$$
+p\,G > (1-p)(T+O) \quad\Longleftrightarrow\quad p > p^*_1 = \frac{T+O}{G+T+O}.
+$$
+
+Second challenge. It is the team's last, so the option value $O$ is spent whether it succeeds or not; only the timeout depends on the outcome. The team should challenge when
+$$
+p\,G - O > (1-p)\,T \quad\Longleftrightarrow\quad p > p^*_2 = \frac{T+O}{G+T}.
+$$
+
+The two thresholds share a numerator, but $O$ drops out of the second denominator, so $p^*_2 > p^*_1$. Using the last challenge always requires more confidence. The gap is largest early in the game, when $O$ is largest, and vanishes at the end, when there is no future challenge to save.
+
+## Win probability models
+
+The gain $G$ comes from a model of $P(\text{win})$ for the team with the ball. If the call is overturned, the challenging team gets the ball with $s$ seconds on the shot clock; if it stands, the opponent gets a fresh possession. With $m$ the challenging team's margin and $t$ the time remaining,
+$$
+G = \underbrace{\widehat{WP}\big(m + \Delta(s),\, t\big)}_{\text{our ball, call overturned}} \;-\; \underbrace{\Big[1 - \widehat{WP}(-m,\, t)\Big]}_{\text{their ball, call stands}}.
+$$
+Here $\Delta(s)$ is the expected points lost by getting the ball with $s$ seconds on the shot clock instead of a fresh possession (see "Value of possession by shot clock" below).
+
+We use logistic regression because the outcome is binary (win or lose) and the decision rule needs probabilities, not classifications. $G$ is a difference of two win probabilities, and $p^*$ compares that difference with costs on the same probability scale. Logistic models also give interpretable effects (odds ratios) for inference. We fit four models of increasing flexibility.
+
+1. Logistic, main effects. The baseline assumes each variable's effect is constant throughout the game.
+$$\text{logit}\,P(\text{win}) = \beta_0 + \beta_1 m + \beta_2 t + \beta_3\, \text{strength} + \beta_4\, \text{home}.$$
+
+2. Logistic with interactions. A lead matters more as time runs out, since the same margin is nearly decisive in the final minutes but easily overcome early. The scaling we use comes from a simple view of scoring. Over the rest of the game, the change in margin behaves roughly like a sum of many small random scores, so its standard deviation grows with the square root of the time left. Whether a lead holds then depends on the lead *relative to that spread*, $m/\sqrt{\tau}$, where $\tau$ is minutes left, much like a $z$-score. We use $\sqrt{\tau+1}$ so the term does not blow up as time runs out ($\tau = 0$). The same logic applies to possession, worth about one point, which gives the term $1/\sqrt{\tau+1}$; without it, possession would enter only through the intercept and be worth the same with 35 minutes left as with 30 seconds left. Team strength and home court work differently because they are *rates*, so their effect on the final margin is proportional to the share of the game left, $f = t/2400$, and fades to zero at the end. The model is
+$$\text{logit}\,P(\text{win}) = \beta_0 + \beta_1 m + \beta_2 \tau + \beta_3\, m\tau + \beta_4 \frac{m}{\sqrt{\tau+1}} + \beta_5 \frac{1}{\sqrt{\tau+1}} + \beta_6\, \text{strength}\cdot f + \beta_7\, \text{home}\cdot f,$$
+with four interactions with time, namely margin × time (through $m\tau$ and $m/\sqrt{\tau+1}$), possession × time, team strength × time, and home court × time. The terms $m$, $\tau$, and $m\tau$ let the data adjust the shape if the square-root scaling is not exactly right.
+
+3. Lasso. To check whether the interaction model is missing structure, we give the lasso a larger set of `r lasso_total` candidate terms, namely the main effects, the terms of model 2, and additional terms that model 2 omits (squared and cubed margin, the square of the scaled margin, squared time, margin × squared time, and margin × team strength). The lasso minimizes the negative log-likelihood plus $\lambda \sum_j |\beta_j|$, which shrinks coefficients toward zero and sets unhelpful ones exactly to zero. We choose $\lambda$ by cross-validation, taking the value with the lowest cross-validated log loss.
+
+4. GAM. A generalized additive model replaces the hand-built margin and time terms with a smooth surface.
+$$\text{logit}\,P(\text{win}) = \beta_0 + g(m, t) + \beta_1\, \text{strength}\cdot f + \beta_2\, \text{home}\cdot f.$$
+Here $g(m,t)$ is a tensor-product spline, a flexible curve in margin and a flexible curve in time, multiplied together, so the surface can bend in both directions and take any interaction shape the data support, rather than the square-root form we imposed in model 2. The basis dimension $k$ (the number of basis functions in each direction) sets its maximum flexibility; we compared $k = 4, 8, 15, 25$.
+
+## Model selection
+
+We split the games 70/30 into training and test sets *by game*. Possessions in the same game share an outcome and are strongly dependent, so splitting individual rows would put nearly identical information in both sets and make test error look better than it is. On the training games we compare models by 5-fold cross-validated log loss, again with folds assigned by game. Log loss, $-\frac1n\sum_i \big[y_i \log \hat p_i + (1-y_i)\log(1-\hat p_i)\big]$, scores predicted probabilities rather than yes/no predictions and heavily penalizes confident mistakes, which suits a model whose probabilities feed directly into a decision. For the GAM, cross-validated error was nearly flat across $k$, so, weighing the bias–variance tradeoff, we choose the simplest $k$ within one standard error of the best, giving $k = 4$. The held-out test games are scored once, overall and in the last five minutes, where challenge decisions matter most. We also report AUC, the probability that the model gives a higher win probability to a team that won than to one that lost.
+
+## Value of possession by shot clock
+
+An overturned out-of-bounds call gives the challenging team the ball with whatever was left on the shot clock when the ball went out; if the call stands, the opponent starts a fresh 30-second possession. To value a possession that starts with $s$ seconds left, we take every inbound moment in the challenge windows (challenge rulings, timeouts, and non-shooting fouls; about 6,000 in all), join each to its possession, and average the points the offense scored on the rest of that possession, in 5-second buckets (figure below). $\Delta(s)$ is the difference between a bucket's average and the full-clock average.
+
+```{r}
+#| out-width: "48%"
+#| fig-align: center
+include_graphics(fig("fig3_shotclock_value.png"))
+```
+
+The pattern is not perfectly monotone. The 16–20 bucket is high because the shot clock resets to 20 after offensive rebounds and kicked balls, so many of those inbounds begin a fresh set rather than a late-clock scramble. The 0–5 bucket is small and noisy.
+
+## Cost of a failed challenge
+
+The value of a timeout, $T$, cannot be estimated from this data, because the possession file does not record timeouts. This is one of the project's main limitations, so we treat $T$ as an assumption and report results at three levels, aggressive (1% win probability), moderate (2%), and conservative (3%). The value of keeping a challenge comes from the data as $O(t) = \lambda\, t\, \bar{V}$, where $\lambda$ is the rate at which teams challenge (`r num(per_game, 2)` challenges per team per game), $t$ is the time remaining, and $\bar V$ is the average value of a real out-of-bounds challenge, which is the observed overturn rate times the model's gain $G$, averaged over all challenges. $O$ shrinks to zero as the game runs out.
+
+# Results
+
+## Model comparison
+
+```{r}
+#| label: tbl-models
+#| tbl-cap: "Cross-validated and held-out performance of the four win probability models. Lower log loss and higher AUC are better."
+table1 |> select(-any_of("Test Brier")) |>
+  kable(format = "latex", booktabs = TRUE)
+```
+
+@tbl-models and @fig-models show the bias–variance tradeoff. The main-effects model is clearly worse (cross-validated log loss `r num(t1("Logistic", "CV log loss"))` vs. `r num(t1("Interactions", "CV log loss"))`), and its error is concentrated late in games (`r num(t1("Logistic", "Test log loss, last 5 min"))` vs. `r num(t1("Interactions", "Test log loss, last 5 min"))` in the last five minutes). Forcing the effect of the score to be constant over time introduces bias exactly where challenges matter. Adding the interaction terms removes almost all of that error. Extra flexibility does not help. The lasso, searching a larger set of terms, and the GAM, with about twice the degrees of freedom, perform no better on held-out games. All four models are well calibrated (predicted probabilities match observed win rates across the range).
+
+```{r}
+#| label: fig-models
+#| fig-cap: "Five-fold cross-validated log loss against model complexity (degrees of freedom, log scale). For the GAM, the point shown is the k selected by the one-standard-error rule."
+#| out-width: "50%"
+#| fig-align: center
+include_graphics(fig("fig4_model_comparison.png"))
+```
+
+We use the interaction model (model 2) for both prediction and inference. It ties the lasso on cross-validated log loss and is within `r num(abs(t1("Interactions", "Test log loss") - t1("Lasso", "Test log loss")))` of it on held-out games, a negligible difference. Applying the same parsimony principle we used to choose the GAM's $k$, we prefer the simpler model, which also has interpretable coefficients with confidence intervals. The lasso serves as a check. Given more terms to choose from, it kept `r lasso_kept` of `r lasso_total`, and the extra polynomial terms in the margin added nothing, confirming that the scaled margin $m/\sqrt{\tau+1}$ captures how a lead's value changes. Possession behaves as expected. Tied with one minute left, getting the ball raises win probability by `r pct(int_swing60)` in the interaction model, against only `r pct(logit_swing60)` in the main-effects model, which cannot let possession matter more late.
+
+## Effects of each parameter
+
+```{r}
+#| label: tbl-odds
+#| tbl-cap: "Odds ratios from the interaction model."
+labels <- c(margin_scaled = "Margin / sqrt(minutes + 1)", ball_scaled = "1 / sqrt(minutes + 1) (having the ball)",
+            home_frac = "Home court x share of game left", strength_frac = "Team strength x share of game left",
+            margin = "Margin", min_left = "Minutes left", `margin:min_left` = "Margin x minutes left")
+infer |> filter(term != "(Intercept)") |>
+  transmute(Term = labels[term], `Odds ratio` = num(estimate), `95% CI` = paste0("[", num(conf.low), ", ", num(conf.high), "]"),
+            `p-value` = if_else(p.value < 0.001, "< 0.001", num(p.value))) |>
+  kable(format = "latex", booktabs = TRUE)
+```
+
+Because the model is fit on the log-odds scale, exponentiated coefficients are odds ratios (@tbl-odds). The margin appears in three terms ($m$, $m\tau$, and $m/\sqrt{\tau+1}$), so its effect at any moment comes from all three together; no single coefficient is "the effect of the margin." The dominant term is the scaled margin. Each one-unit increase in $m/\sqrt{\tau+1}$ multiplies the odds of winning by about `r num(or_("margin_scaled")$estimate, 2)`. With 16 minutes left a 4-point lead is one unit; with 3 minutes left a 2-point lead is. The same lead is worth more as time runs out, and this term carries that effect. Having the ball also matters more late (odds ratio `r num(or_("ball_scaled")$estimate, 2)` on the scaled possession term), while home court and team strength matter most early, since both are scaled by the share of the game remaining.
+
+Two caveats apply. Possessions in the same game share an outcome, so they are not independent and the reported standard errors are likely too small; game-clustered standard errors would be wider. And because the terms are correlated by construction (all depend on time), individual coefficients are less reliable than the fitted surface as a whole.
+
+## How sure should the staff be?
+
+@fig-grid shows $p^*$ across game states for a first challenge between evenly matched teams at a neutral site, with a moderate timeout value. Blue cells need little confidence; red cells need near-certainty.
+
+```{r}
+#| label: fig-grid
+#| fig-cap: "Confidence needed to challenge an out-of-bounds call ($p^*$), by minutes left and score margin, for three shot-clock readings if the call is overturned. First challenge, even teams, neutral site, timeout worth 2% win probability."
+#| out-width: "85%"
+#| fig-align: center
+include_graphics(fig("fig5_grid_shotclock.png"))
+```
+
+The inputs differ greatly in importance, mirroring the effects in @tbl-odds. Time and score dominate. Tied with about a minute left, the staff needs only `r pct(p_at("30 on shot clock", 0, 75))` confidence that the call is wrong, against `r pct(p_at("30 on shot clock", 0, 2085))` five minutes into the game; up 15 with ten minutes left, it needs `r pct(p_at("30 on shot clock", 15, 585))`, because a single possession barely moves a decided game. The shot clock matters, but less. Tied with about five minutes left, getting the ball back with a fresh shot clock requires `r pct(p_at("30 on shot clock", 0, 285))` confidence, against `r pct(p_at("5 on shot clock", 0, 285))` with 5 seconds left. The challenge number matters most early. Five minutes into a tied game, a first challenge needs `r pct(p_at("1st challenge", 0, 2085))` confidence and a second `r pct(p_at("2nd challenge", 0, 2085))`; with a minute left the two are nearly equal (`r pct(p_at("1st challenge", 0, 75))` and `r pct(p_at("2nd challenge", 0, 75))`). The timeout assumption shifts the whole grid. In close games ($|m| \le 5$), the median confidence needed is `r pct(to_med[str_detect(names(to_med), "Aggressive")])` if a timeout is worth 1% win probability, `r pct(to_med[str_detect(names(to_med), "Moderate")])` at 2%, and `r pct(to_med[str_detect(names(to_med), "Conservative")])` at 3%. The pattern is the same under all three, but the exact thresholds depend on this assumption.
+
+## A decision tool
+
+To make the model usable in the seconds between a stoppage and the decision to challenge, we built an interactive app in R Shiny (@fig-app). Team strength, venue, and the timeout value can be set before the game; during it, the staff sets only the score margin, time remaining, shot clock, and challenge number. The app returns the required confidence and the full grid with the current game state marked, using the same model outputs as this report.
+
+```{r}
+#| label: fig-app
+#| fig-pos: "H"
+#| fig-cap: "The challenge calculator. Down 5 with one minute left, favored by 5, conservative timeout value. The staff should challenge if at least 43% sure the call is wrong."
+#| out-width: "52%"
+#| fig-align: center
+include_graphics(fig("app_screenshot.png"))
+```
+
+# Conclusion
+
+A challenge is worth it when the possession it could win is worth more than the timeout and future challenge it risks, and that balance depends strongly on the game state. Late in close games a coordinator should challenge out-of-bounds calls even when fairly unsure; early in games, or in blowouts, the bar approaches certainty. Win probability in college basketball is well described by a logistic model in which the margin and possession are scaled by the square root of the time remaining. More flexible models add nothing, while dropping the interactions costs accuracy exactly where challenge decisions are made.
+
+## Limitations and future work
+
+Timeout value. $T$ is assumed rather than estimated. Full play-by-play with timeouts would allow it to be estimated, for example by comparing outcomes of teams in similar game states with different timeouts remaining.
+
+Selection in the overturn rates. Observed overturn rates come from calls coaches chose to challenge, so they overstate how often a marginal call would be overturned. We kept them out of $p^*$ except through $O$, and as a rough check compared each real out-of-bounds challenge with its $p^*$. Treating each half's overturn rate as uncertain, with a $\text{Beta}(1 + x,\, 1 + n - x)$ posterior for $x$ overturns in $n$ challenges (2,000 draws), `r pct(btw("1st half")$share_cleared)` (95% interval `r pct(btw("1st half")$lo95)`–`r pct(btw("1st half")$hi95)`) of first-half challenges and `r pct(btw("2nd half")$share_cleared)` (`r pct(btw("2nd half")$lo95)`–`r pct(btw("2nd half")$hi95)`) of second-half challenges cleared the bar, and `r pct(late_lost)` of second-half challenges came in already-decided games where the model sees almost nothing to gain. This interval captures sampling uncertainty but not the selection bias itself, which this data cannot remove. The remedy is to log the coordinator's stated confidence on every reviewed play, challenged or not, so that over a season we can check whether "70% sure" is overturned about 70% of the time and recalibrate.
+
+Inputs. Team strength is a season-average proxy that uses later games; a pregame rating such as KenPom would remove that look-ahead. The shot-clock values come only from plays near challenges and are noisy in the shortest buckets.
+
+Scope. The model covers out-of-bounds challenges in regulation and ignores foul trouble. Future versions will extend it to goaltending and restricted-arc challenges, where foul trouble matters, and to overtime. Possessions within a game are not independent, so the reported standard errors are understated.
+
+# References
+
+[1] NCAA men's basketball rules change announcement (June 2025), reported by FOX Sports, "NCAA will now allow coaches' challenges in men's and women's basketball."
+
+[2] Fox News, "March Madness meets iPad era: how coaches' challenges are changing the game" (March 2026).
+
+[3] CBB Analytics, play-by-play and possession data provided for this project (December 2026).

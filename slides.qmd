@@ -1,0 +1,364 @@
+---
+title: "When Is a Coach's Challenge Worth It?"
+subtitle: "A decision model for out-of-bounds challenges"
+author: "Aaron Siminou · STA 325 Final Project"
+format:
+  revealjs:
+    theme: simple
+    slide-number: true
+    transition: none
+    width: 1280
+    height: 720
+    css: slides.css
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(tidyverse)
+library(knitr)
+
+out <- "output"
+rep <- file.path(out, "report")
+fig <- function(name) file.path(rep, name)
+pct <- function(x) paste0(round(100 * x), "%")
+num <- function(x, d = 3) format(round(x, d), nsmall = d)
+
+pos   <- read_rds(file.path(out, "pos_model.rds"))
+ch    <- read_rds(file.path(out, "challenges.rds"))
+rates <- read_csv(file.path(out, "table_overturn_rates.csv"), show_col_types = FALSE)
+grid  <- read_csv(file.path(out, "grid_values.csv"), show_col_types = FALSE)
+infer <- read_csv(file.path(out, "table_inference_interactions.csv"), show_col_types = FALSE)
+
+p_at <- function(scen, m, t) grid |> filter(scenario == scen, margin == m, time_left == t) |> pull(p_star)
+n_poss <- format(nrow(pos), big.mark = ",")
+n_games <- format(n_distinct(pos$gameId), big.mark = ",")
+n_oob <- format(nrow(ch), big.mark = ",")
+r1 <- rates |> filter(half == "1st half") |> pull(rate)
+r2 <- rates |> filter(half == "2nd half + OT") |> pull(rate)
+```
+
+## Coaches can now challenge calls
+
+- New in 2025–26
+- Out of bounds, goaltending, restricted arc
+- Need a timeout to challenge
+- Lose it → lose the timeout and future challenges
+
+::: {.notes}
+Even with three refs, calls get missed. New rule this season lets coaches challenge three call types. Cost: you need a timeout, and a failed challenge costs it plus any future challenge. Example: Florida's challenge against Vanderbilt swung its win probability by about 30%.
+:::
+
+## The problem
+
+::: {.columns}
+::: {.column width="55%" .v-center}
+The call has to be made **in seconds**
+
+A video coordinator, an iPad, a replay
+
+No systematic way to weigh **what it could gain** vs. **what it risks**
+:::
+::: {.column width="45%"}
+```{r}
+#| out-width: "100%"
+# To add a photo: save it as images/staff.jpg in your project folder
+if (file.exists("images/staff.jpg")) include_graphics("images/staff.jpg")
+```
+:::
+:::
+
+::: {.notes}
+The decision happens in seconds. The video coordinator has a sense of whether the call is wrong, but nothing that weighs the gain against the cost. That's the gap this project fills.
+:::
+
+## Our goal
+
+::: {.columns}
+::: {.column width="33%"}
+### Predict
+Win probability from the game state
+:::
+::: {.column width="33%"}
+### Infer
+How do score, time, possession, home court, and team strength combine?
+:::
+::: {.column width="33%"}
+### Decide
+How sure do you need to be before challenging?
+:::
+:::
+
+<br>
+
+::: {.center-text .muted}
+Focus: out-of-bounds challenges · Built for Duke Men's Basketball
+:::
+
+::: {.notes}
+Three goals. Predict win probability, so a possession can be valued in wins. Infer how the game-state factors combine, especially whether a lead's value depends on time left. And decide: the minimum confidence needed to challenge. Out-of-bounds only, the most common challenge.
+:::
+
+## The data
+
+::: {.columns}
+::: {.column width="33%" .center-col}
+[`r n_poss`]{.big-number}
+
+possessions
+:::
+::: {.column width="33%" .center-col}
+[`r n_games`]{.big-number}
+
+men's D-I games
+:::
+::: {.column width="33%" .center-col}
+[`r n_oob`]{.big-number}
+
+out-of-bounds challenges
+:::
+:::
+
+<br>
+
+::: {.center-text .muted}
+CBB Analytics · 2025–26 and 2026–27 seasons
+:::
+
+
+::: {.notes}
+Data from CBB Analytics. Emailed the founder, met with him, and he built two files for this: every possession, and every challenge with the plays around it. Joined on game ID and possession number for the shot-clock piece.
+:::
+
+## Coaches are pickier early {.nostretch}
+
+```{r}
+#| out-width: "62%"
+#| fig-align: center
+include_graphics(fig("fig2_overturn_by_time.png"))
+```
+
+::: {.center-text .muted}
+Overturned `r pct(r1)` in the 1st half vs. `r pct(r2)` in the 2nd
+:::
+
+
+::: {.notes}
+Overturn rate drops through the game. Likely coaches only challenge early when they're very sure, and take more risk late. These rates are which calls coaches chose to challenge, not how often refs are wrong, so the model doesn't rely on them.
+:::
+
+## The decision rule
+
+::: {.eq-block}
+**First challenge**
+
+$$pG \;>\; (1-p)(T+O) \quad\Longleftrightarrow\quad p \;>\; p_1^* = \frac{T+O}{G+T+O}$$
+
+**Last challenge**
+
+$$pG - O \;>\; (1-p)\,T \quad\Longleftrightarrow\quad p \;>\; p_2^* = \frac{T+O}{G+T}$$
+:::
+
+::: {.columns .small-text}
+::: {.column width="25%" .center-col}
+$p$ = staff's confidence the call is wrong
+:::
+::: {.column width="25%" .center-col}
+$G$ = win probability gained if overturned
+:::
+::: {.column width="25%" .center-col}
+$T$ = value of the timeout
+:::
+::: {.column width="25%" .center-col}
+$O$ = value of keeping a challenge
+:::
+:::
+
+::: {.notes}
+Challenge when the expected gain beats the expected loss. On a first challenge: if it succeeds, gain G and keep everything; if it fails, lose the timeout and the remaining challenge. Solve for p and you get p star one. On the last challenge, O is spent whether it works or not, so it moves to the left side and drops out of the denominator. Same numerator, smaller denominator, so the last challenge always needs more confidence. The gap is largest early, when O is large, and disappears at the end.
+:::
+
+## What's at stake: $G$
+
+::: {.eq-block}
+$$G \;=\; \underbrace{\widehat{WP}\big(m+\Delta(s),\,t\big)}_{\text{our ball, call overturned}} \;-\; \underbrace{\Big[\,1-\widehat{WP}(-m,\,t)\Big]}_{\text{their ball, call stands}}$$
+:::
+
+::: {.columns .small-text}
+::: {.column width="33%" .center-col}
+$m$ = our margin
+:::
+::: {.column width="33%" .center-col}
+$t$ = time left
+:::
+::: {.column width="33%" .center-col}
+$\Delta(s)$ = expected points with $s$ seconds on the shot clock
+:::
+:::
+
+<br>
+
+::: {.center-text .muted}
+Needs a win probability model → four candidates
+:::
+
+::: {.notes}
+G compares the two worlds. If overturned, we get the ball with s seconds on the shot clock, worth Delta(s) points. If the call stands, the opponent has the ball, and their win probability is our win probability flipped. Every row in the data is a possession from the view of the team with the ball, so one model gives both sides. So G needs a win probability model, which is where the machine learning comes in.
+:::
+
+## Four models, simple to flexible
+
+::: {.model-eqs}
+**1 · Logistic**
+$$\text{logit}\,P(\text{win}) = \beta_0 + \beta_1 m + \beta_2 t + \beta_3\,\text{strength} + \beta_4\,\text{home}$$
+
+**2 · Interactions**
+$$\text{logit}\,P(\text{win}) = \beta_0 + \beta_1 m + \beta_2 \tau + \beta_3 m\tau + \beta_4 \frac{m}{\sqrt{\tau+1}} + \beta_5 \frac{1}{\sqrt{\tau+1}} + \beta_6\,\text{strength}\cdot f + \beta_7\,\text{home}\cdot f$$
+
+**3 · Lasso** (15 candidate terms)
+$$\min_\beta \; -\ell(\beta) + \lambda \sum_j |\beta_j|$$
+
+**4 · GAM**
+$$\text{logit}\,P(\text{win}) = \beta_0 + g(m, t) + \beta_1\,\text{strength}\cdot f + \beta_2\,\text{home}\cdot f$$
+:::
+
+::: {.center-text .muted .small-text}
+$\tau$ = minutes left · $f$ = share of game left · chosen by 5-fold CV log loss, split by game
+:::
+
+::: {.notes}
+Four logistic models, from rigid to flexible. Model 1 assumes each effect is constant all game. Model 2 is the key idea: the rest of the game is a sum of many random scoring swings, so its spread grows with the square root of time. A lead divided by root time works like a z-score. A 4-point lead with 16 minutes left is like a 2-point lead with 3 left. Having the ball is scaled the same way, and strength and home court fade as the game runs out. Lasso starts from more terms and lets the penalty pick, with lambda chosen by cross-validation. The GAM replaces the hand-built terms with a smooth surface g over margin and time.
+:::
+
+## The simple interaction model wins {.nostretch}
+
+```{r}
+#| out-width: "58%"
+#| fig-align: center
+include_graphics(fig("fig4_model_comparison.png"))
+```
+
+::: {.center-text .muted}
+Interactions fix the bias · extra flexibility adds nothing
+:::
+
+
+::: {.notes}
+Bias-variance. Main effects only is too rigid, worse especially late in games. Interactions fix that. Lasso and GAM add flexibility but no accuracy, so by parsimony we use the interaction model for prediction and inference. All four are well calibrated.
+:::
+
+
+## What the model says
+
+```{r}
+labels <- c(margin_scaled = "Margin / √(minutes + 1)",
+            ball_scaled = "Having the ball: 1 / √(minutes + 1)",
+            home_frac = "Home court × share of game left",
+            strength_frac = "Team strength × share of game left",
+            margin = "Margin", min_left = "Minutes left",
+            `margin:min_left` = "Margin × minutes left")
+infer |>
+  filter(term != "(Intercept)") |>
+  mutate(term = factor(term, levels = names(labels))) |>
+  arrange(term) |>
+  transmute(Term = labels[as.character(term)],
+            `Odds ratio` = num(estimate),
+            `95% CI` = paste0("[", num(conf.low), ", ", num(conf.high), "]"),
+            `p-value` = if_else(p.value < 0.001, "< 0.001", num(p.value))) |>
+  kable(format = "html", align = "lccc", table.attr = 'class="odds-table"')
+```
+
+::: {.center-text .muted}
+The same lead is worth more as time runs out
+:::
+
+::: {.notes}
+Exponentiated coefficients are odds ratios. The scaled margin dominates: each one-unit increase in margin over root time multiplies the odds of winning by about three. Having the ball matters more late. Home court and team strength matter most early, since they're scaled by the share of the game left. Margin shows up in three terms, so no single coefficient is "the effect of margin." Caveat: possessions in the same game aren't independent, so these standard errors are too small, and the terms are correlated by construction, so the surface is more reliable than any one coefficient.
+:::
+
+## The ball is worth less as the shot clock runs {.nostretch}
+
+```{r}
+#| out-width: "60%"
+#| fig-align: center
+include_graphics(fig("fig3_shotclock_value.png"))
+```
+
+
+::: {.notes}
+An overturned out-of-bounds call gives you the ball with whatever was left on the shot clock. Less clock, fewer expected points. 16-20 is high because of the 20-second reset after offensive rebounds.
+:::
+
+## How sure should you be? {.nostretch}
+
+```{r}
+#| out-width: "76%"
+#| fig-align: center
+include_graphics(fig("fig5_grid_shotclock.png"))
+```
+
+::: {.columns .small-text}
+::: {.column width="33%" .center-col}
+Tied, 1:00 left
+
+[`r pct(p_at("30 on shot clock", 0, 75))`]{.mid-number}
+:::
+::: {.column width="33%" .center-col}
+Tied, 5 min in
+
+[`r pct(p_at("30 on shot clock", 0, 2085))`]{.mid-number}
+:::
+::: {.column width="33%" .center-col}
+Up 15, 10:00 left
+
+[`r pct(p_at("30 on shot clock", 15, 585))`]{.mid-number}
+:::
+:::
+
+
+::: {.notes}
+Each cell is the confidence needed. Blue is a low bar, red near-certainty. Time and score dominate; shot clock matters but less. Tied late: challenge even when fairly unsure. Blowouts: almost never.
+:::
+
+## Limitations
+
+- Timeout value is assumed (1–3%)
+- Overturn rates reflect which calls coaches chose
+- Team strength is a proxy
+- Out of bounds only, regulation only
+
+
+::: {.notes}
+Timeout value can't be estimated from this data, so I show 1 to 3 percent. Overturn rates are selected. Team strength is a season-average stand-in for KenPom. Out of bounds and regulation only.
+:::
+
+## Next steps for Duke
+
+- Goaltending and restricted-arc challenges
+- Real pregame ratings
+- Log the coordinator's confidence on every replay
+- Check: does "70% sure" get overturned 70% of the time?
+
+
+::: {.notes}
+Extend to the other call types, plug in real pregame ratings, and log the coordinator's confidence on every replay so we can check calibration over a season.
+:::
+
+## The challenge calculator {.nostretch}
+
+```{r}
+#| out-width: "70%"
+#| fig-align: center
+include_graphics(fig("app_screenshot.png"))
+```
+
+::: {.center-text .muted}
+Live demo · Questions?
+:::
+
+
+::: {.notes}
+Pregame: team strength, venue, timeout value. In game: margin, time, shot clock, which challenge. One number comes back. Try tied with a minute left, then up 15.
+:::
